@@ -1,0 +1,6 @@
+{
+  "mod:herdr-db": {
+    "cmd-enter": "herdr-db.run",
+    "ctrl-enter": "herdr-db.run"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "place": "none",
+  "title": "Databases",
+  "focusable": true,
+  "palette": [
+    { "title": "Databases: Open", "command": "tab.new", "args": { "name": "Databases", "mod": "herdr-db" }, "group": "Databases", "words": "sql postgres mysql mongo redis elasticsearch db client datagrip" },
+    { "title": "Databases: Run Statement", "command": "herdr-db.run", "group": "Databases", "words": "query execute sql" },
+    { "title": "Databases: New Connection", "command": "herdr-db.new", "group": "Databases", "words": "add database server" },
+    { "title": "Databases: Edit Connection", "command": "herdr-db.edit", "group": "Databases", "words": "change database server" },
+    { "title": "Databases: Import Connections", "command": "herdr-db.import", "group": "Databases", "words": "load config file" },
+    { "title": "Databases: Export Connections", "command": "herdr-db.export", "group": "Databases", "words": "save config file backup share" }
+  ]
+}
