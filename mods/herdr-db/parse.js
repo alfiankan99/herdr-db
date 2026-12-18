@@ -144,13 +144,14 @@ export function lines(text) {
 export const lineAt = (text, range) => at(text, range, lines);
 
 // Kibana console requests: a line `METHOD /path`, then its JSON body up to the next request.
+// Lines starting with # or // are comments, between requests or inside a body.
 const METHOD = /^(GET|POST|PUT|DELETE|HEAD|PATCH)\s+(\S+)\s*$/i;
 export function requests(text) {
   const out = [];
   let cur = null, offset = 0;
   for (const line of text.split("\n")) {
     const m = METHOD.exec(line.trim());
-    if (m) {
+    if (/^\s*(#|\/\/)/.test(line)) { /* a comment */ } else if (m) {
       if (cur) out.push(cur);
       cur = { start: offset, end: offset + line.length, method: m[1].toUpperCase(), path: m[2], body: [] };
     } else if (cur) { cur.body.push(line); cur.end = offset + line.length; }
@@ -188,6 +189,29 @@ export function words(line) {
   }
   if (cur !== null) out.push(cur);
   return out;
+}
+
+// A table as CSV (RFC 4180): a header line, then one line per row. A field is quoted when it
+// has a comma, a quote, a line break or space at either end; NULL is an empty field.
+export function toCsv(columns, rows) {
+  const field = (v) => {
+    if (v === null || v === undefined) return "";
+    const s = String(v);
+    return /[",\r\n]|^\s|\s$/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  return [columns, ...rows].map((r) => r.map(field).join(",")).join("\n") + "\n";
+}
+
+// Rows as objects keyed by column. A name that repeats gets _2, _3… so no value is lost.
+export function toObjects(columns, rows) {
+  const seen = new Map();
+  const keys = columns.map((c) => {
+    const name = String(c);
+    const n = (seen.get(name) ?? 0) + 1;
+    seen.set(name, n);
+    return n === 1 ? name : `${name}_${n}`;
+  });
+  return rows.map((r) => Object.fromEntries(keys.map((k, i) => [k, r[i] ?? null])));
 }
 
 // A word as Redis commands take it back: quoted when it has spaces or quotes.

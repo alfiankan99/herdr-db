@@ -10,6 +10,7 @@
 // and throws an Error with the client's own message when it fails.
 import { exec } from "herdr";
 import * as P from "./parse.js";
+import * as C from "./complete.js";
 import { SERVICE, folder } from "./secrets.js";
 
 // Where Homebrew keeps the clients it doesn't link (libpq, mysql-client).
@@ -80,8 +81,10 @@ const postgres = {
   name: "PostgreSQL", short: "PG", color: "#336791", port: 5432, user: "postgres", database: "postgres", language: "sql",
   split: P.sqlAt,
   hello: "SELECT version();",
-  async run(conn, db, q) {
-    const r = await sh(PG, conn, [conn.host || "localhost", conn.port || 5432, conn.user || "postgres", db || conn.database || "postgres", conn.ssl, q]);
+  // `\c name` (psql's own): the console's database becomes `name`.
+  use: (q) => /^\\c(?:onnect)?\s+"?([^"\s;]+)"?\s*;?$/i.exec(q)?.[1] ?? null,
+  async run(conn, db, q, { max } = {}) {
+    const r = await sh(PG, conn, [conn.host || "localhost", conn.port || 5432, conn.user || "postgres", db || conn.database || "postgres", conn.ssl, q], { max });
     if (r.code !== 0) throw fail(r);
     const out = r.stdout.replace(/\n$/, "");
     if (!out) return { kind: "message", text: "Done" };
@@ -105,6 +108,30 @@ const postgres = {
     }));
   },
   sample: "SELECT now();\n",
+  tableQuery: (_db, t) => `SELECT * FROM ${quoteIdent(t.schema)}.${quoteIdent(t.name)} LIMIT 100;`,
+  // Every table's columns and keys, for the ERD (partitions show as their parent table).
+  async schema(conn, db) {
+    const max = 400000;
+    const cols = await this.run(conn, db, `SELECT n.nspname, c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull
+      FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition AND a.attnum > 0 AND NOT a.attisdropped
+        AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_%'
+      ORDER BY 1, 2, a.attnum`, { max });
+    const names = (array) => `(SELECT string_agg(a.attname, chr(31) ORDER BY k.ord) FROM unnest(con.${array}) WITH ORDINALITY AS k(num, ord)
+        JOIN pg_attribute a ON a.attrelid = con.${array === "conkey" ? "conrelid" : "confrelid"} AND a.attnum = k.num)`;
+    const keys = await this.run(conn, db, `SELECT n.nspname, c.relname, con.conname, con.contype, ${names("conkey")}, fn.nspname, fc.relname, ${names("confkey")}
+      FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+      LEFT JOIN pg_class fc ON fc.oid = con.confrelid LEFT JOIN pg_namespace fn ON fn.oid = fc.relnamespace
+      WHERE con.contype IN ('p', 'f') AND NOT c.relispartition AND n.nspname NOT IN ('pg_catalog', 'information_schema')`, { max });
+    const list = (v) => (v ? v.split("\u001f") : []);
+    return {
+      truncated: Boolean(cols.more || keys.more),
+      columns: (cols.rows ?? []).map(([schema, table, column, type, notNull]) => ({ schema, table, column, type, notNull: notNull === "t" })),
+      keys: (keys.rows ?? []).map(([schema, table, name, kind, own, refSchema, refTable, ref]) => ({
+        schema, table, name, kind: kind === "p" ? "pk" : "fk", cols: list(own), refSchema, refTable, refCols: list(ref),
+      })),
+    };
+  },
 };
 
 // ---- MySQL ----
@@ -126,12 +153,14 @@ const mysql = {
   name: "MySQL", short: "MY", color: "#00758f", port: 3306, user: "root", database: "", language: "sql",
   split: P.sqlAt,
   hello: "SELECT VERSION() AS version;",
-  async run(conn, db, q) {
+  use: (q) => /^use\s+`?([^`;\s]+)`?\s*;?$/i.exec(q)?.[1] ?? null,
+  async run(conn, db, q, { max } = {}) {
     const reads = READS.test(P.bare(q));
     const sql = reads ? q : `${P.bare(q)};\nSELECT ROW_COUNT() AS affected_rows`;
-    const r = await sh(MY, conn, [conn.host || "127.0.0.1", conn.port || 3306, conn.user || "root", db ?? conn.database ?? "", sql]);
+    const r = await sh(MY, conn, [conn.host || "127.0.0.1", conn.port || 3306, conn.user || "root", db ?? conn.database ?? "", sql], { max });
     if (r.code !== 0) throw fail(r);
-    if (!r.stdout.trim()) return { kind: "message", text: "Done" };
+    // mysql --batch prints nothing at all, not even the header, for a read with no rows.
+    if (!r.stdout.trim()) return { kind: "message", text: reads ? "0 rows" : "Done" };
     const rows = P.tsv(r.stdout);
     const columns = rows.shift() ?? [];
     if (!reads && columns[0] === "affected_rows") {
@@ -154,14 +183,50 @@ const mysql = {
     }));
   },
   sample: "SHOW DATABASES;\n",
+  tableQuery: (db, t) => `SELECT * FROM ${quoteIdent(db, "`")}.${quoteIdent(t.name, "`")} LIMIT 100;`,
+  // The database's tables, columns and keys, for the ERD. A key to another database keeps its
+  // schema, so it doesn't land on a table of this one with the same name.
+  async schema(conn, db) {
+    if (!db) throw new Error("Choose a database first: the ERD shows one database");
+    const max = 400000, US = "\u001f";
+    const cols = await this.run(conn, db, `SELECT c.TABLE_NAME, c.COLUMN_NAME, c.COLUMN_TYPE, c.IS_NULLABLE
+      FROM information_schema.COLUMNS c JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+      WHERE c.TABLE_SCHEMA = ${sqlString(db)} AND t.TABLE_TYPE = 'BASE TABLE'
+      ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION`, { max });
+    const keys = await this.run(conn, db, `SELECT k.TABLE_NAME, k.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE,
+        GROUP_CONCAT(k.COLUMN_NAME ORDER BY k.ORDINAL_POSITION SEPARATOR '${US}'), k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME,
+        GROUP_CONCAT(k.REFERENCED_COLUMN_NAME ORDER BY k.ORDINAL_POSITION SEPARATOR '${US}')
+      FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.TABLE_CONSTRAINTS tc
+        ON tc.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND tc.TABLE_NAME = k.TABLE_NAME AND tc.CONSTRAINT_NAME = k.CONSTRAINT_NAME
+      WHERE k.TABLE_SCHEMA = ${sqlString(db)} AND tc.CONSTRAINT_TYPE IN ('PRIMARY KEY', 'FOREIGN KEY')
+      GROUP BY k.TABLE_NAME, k.CONSTRAINT_NAME, tc.CONSTRAINT_TYPE, k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME`, { max });
+    const list = (v) => (v ? v.split(US) : []);
+    return {
+      truncated: Boolean(cols.more || keys.more),
+      columns: (cols.rows ?? []).map(([table, column, type, nullable]) => ({ schema: null, table, column, type, notNull: nullable === "NO" })),
+      keys: (keys.rows ?? []).map(([table, name, kind, own, refSchema, refTable, ref]) => ({
+        schema: null, table, name, kind: kind === "PRIMARY KEY" ? "pk" : "fk", cols: list(own),
+        refSchema: refSchema && refSchema !== db ? refSchema : null, refTable, refCols: list(ref),
+      })),
+    };
+  },
 };
 
 // ---- MongoDB ----
 
-const MONGO = `need mongosh "Install it: brew install mongosh"
+// $1 = "old": the server is older than mongosh's driver allows (MongoDB < 4.4 for mongosh 2.14),
+// so use a mongosh 2.3 kept beside it.
+// shortcut: install hint is for Apple Silicon macOS only, give per-OS hints if others need it.
+const MONGO = `if [ "$1" = old ]; then bin=$HOME/.local/bin/mongosh-old
+  need "$bin" "This server is too old for your mongosh. Install mongosh 2.3.9 beside it: curl -fsSL https://downloads.mongodb.com/compass/mongosh-2.3.9-darwin-arm64.zip -o /tmp/mongosh.zip && unzip -jo /tmp/mongosh.zip '*/bin/mongosh' -d /tmp/mongosh-old && mkdir -p ~/.local/bin && mv /tmp/mongosh-old/mongosh ~/.local/bin/mongosh-old"
+else bin=mongosh; need mongosh "Install it: brew install mongosh"; fi
+shift
 pw=$(secret "$acct")
 if [ -n "$pw" ]; then HERDR_DB_PW=$pw; export HERDR_DB_PW; fi
-cap mongosh --nodb --quiet --json=relaxed --eval "$1"`;
+cap "$bin" --nodb --quiet --json=relaxed --eval "$1"`;
+
+// Connections whose server answered "too old" once: they go straight to mongosh-old after.
+const oldServers = new Set();
 
 export function mongoUri(conn) {
   let uri = conn.uri?.trim();
@@ -210,8 +275,14 @@ const mongodb = {
   name: "MongoDB", short: "MG", color: "#47a248", port: 27017, user: "", database: "test", language: "javascript",
   split: P.blockAt,
   hello: "db.runCommand({ buildInfo: 1 }).version",
+  use: (q) => /^use\s+([^\s;]+)\s*;?$/.exec(q)?.[1] ?? null,
   async eval(conn, db, code, max) {
-    const r = await sh(MONGO, conn, [mongoScript(conn, db, code)], { max: max ?? 400000, timeout: 60000 });
+    const run = () => sh(MONGO, conn, [oldServers.has(conn.id) ? "old" : "", mongoScript(conn, db, code)], { max: max ?? 400000, timeout: 60000 });
+    let r = await run();
+    if (r.code !== 0 && !oldServers.has(conn.id) && /reports maximum wire version/.test(r.stderr + r.stdout)) {
+      oldServers.add(conn.id);
+      r = await run();
+    }
     if (r.code !== 0) throw fail(r);
     const out = r.stdout.trim();
     if (!out) return undefined;
@@ -266,6 +337,7 @@ const redis = {
   name: "Redis", short: "RD", color: "#dc382d", port: 6379, user: "", database: "0", language: "text",
   split: P.lineAt,
   hello: "PING",
+  use: (q) => /^select\s+(\d+)$/i.exec(q)?.[1] ?? null,
   async call(conn, db, args, opts) {
     return sh(REDIS, conn, [conn.host || "localhost", conn.port || 6379, conn.user, db ?? conn.database ?? "0", conn.tls ? "1" : "", ...args], opts);
   },
@@ -325,6 +397,30 @@ if [ -n "$insecure" ]; then set -- "$@" -k; fi
 if [ -n "$body" ]; then set -- "$@" --data-binary "$body"; fi
 curl "$@" "\${url%/}$path"`;
 
+// Aggregations as rows: one per bucket (its key, its count and what was computed inside it),
+// or one per metric. Deeper buckets stay in the JSON.
+function aggRows(aggs) {
+  const values = (o) => {
+    const out = {};
+    for (const [k, v] of Object.entries(o ?? {})) {
+      if (!v || typeof v !== "object") continue;
+      if ("value" in v) out[k] = v.value_as_string ?? v.value;
+      else if ("count" in v && "avg" in v) for (const s of ["count", "min", "max", "avg", "sum"]) out[`${k}.${s}`] = v[s];
+      else if (v.values && typeof v.values === "object") for (const [p, x] of Object.entries(v.values)) out[`${k}.${p}`] = x;
+    }
+    return out;
+  };
+  const rows = [];
+  for (const [name, a] of Object.entries(aggs ?? {})) {
+    const b = a?.buckets;
+    const buckets = Array.isArray(b) ? b : b && typeof b === "object" ? Object.entries(b).map(([key, x]) => ({ key, ...x })) : null;
+    if (buckets) for (const x of buckets) rows.push({ aggregation: name, key: x.key_as_string ?? x.key, doc_count: x.doc_count, ...values(x) });
+    else if (a && "doc_count" in a) rows.push({ aggregation: name, doc_count: a.doc_count, ...values(a) });
+    else rows.push({ aggregation: name, ...values({ [name]: a }) });
+  }
+  return rows;
+}
+
 function esResult(status, text) {
   let v;
   try { v = JSON.parse(text); } catch { v = undefined; }
@@ -339,9 +435,22 @@ function esResult(status, text) {
     const docs = v.hits.hits.map((h) => ({ _index: h._index, _id: h._id, _score: h._score, ...(h._source ?? h.fields ?? {}) }));
     const t = P.table(docs, ["_index", "_id", "_score"]);
     const total = typeof v.hits.total === "object" ? `${v.hits.total.relation === "gte" ? "≥ " : ""}${v.hits.total.value}` : v.hits.total;
-    return { kind: "table", ...t, docs, json, note: `${total} hits · took ${v.took} ms` };
+    // "size": 0 with aggregations: the aggregations are the answer.
+    if (v.aggregations && !docs.length) {
+      const rows = aggRows(v.aggregations);
+      return { kind: "table", ...P.table(rows), docs: rows, json, note: `aggregations over ${total} hits · took ${v.took} ms` };
+    }
+    return { kind: "table", ...t, docs, json, note: `${total} hits · took ${v.took} ms${v.aggregations ? " · aggregations in JSON" : ""}` };
+  }
+  if (typeof v?.count === "number" && v._shards && Object.keys(v).length <= 3) {
+    return { kind: "message", text: `${v.count} ${v.count === 1 ? "document matches" : "documents match"}`, json };
   }
   if (Array.isArray(v) && v.every((x) => x && typeof x === "object")) return { kind: "table", ...P.table(v), docs: v, json };
+  // _sql answers with its own columns and rows.
+  if (Array.isArray(v?.columns) && Array.isArray(v?.rows) && v.columns.every((c) => c?.name)) {
+    const columns = v.columns.map((c) => c.name);
+    return { kind: "table", columns, rows: v.rows.map((r) => r.map(P.cell)), docs: P.toObjects(columns, v.rows), json, note: v.cursor ? "more rows: page on with the cursor" : null };
+  }
   if (v?.acknowledged !== undefined && Object.keys(v).length <= 3) return { kind: "message", text: `Acknowledged: ${v.acknowledged}`, json };
   return { kind: "text", text: json, language: "json" };
 }
@@ -367,6 +476,11 @@ const elasticsearch = {
     return this.request(conn, method, path, body);
   },
   async databases() { return null; },
+  // An index's fields and their types, from its mapping (for completion and the snippets).
+  async fields(conn, index) {
+    const r = await this.request(conn, "GET", `/${index}/_mapping`);
+    return C.mappingFields(JSON.parse(r.text ?? r.json ?? "{}"));
+  },
   async objects(conn) {
     const r = await this.request(conn, "GET", "/_cat/indices?format=json&h=index,docs.count,health&s=index");
     const rows = r.rows ?? [];
